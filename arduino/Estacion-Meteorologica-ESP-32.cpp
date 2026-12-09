@@ -25,7 +25,7 @@
 #define TIMEOUT_LIMIT_MILLIS 600000
 #define FIRST_MEASUREMENT_DELAY_MILLIS 5000   // primera medición poco después de arrancar
 #define STA_CONNECT_TIMEOUT_MILLIS 15000      // máximo de espera al conectar al WiFi
-#define STA_RETRY_MILLIS 30000                // reintento de conexión si se pierde el WiFi
+#define STA_RETRY_MILLIS 60000                // reintento de conexión si no hay WiFi (solo con el AP sin clientes)
 #define CLIENT_TIMEOUT_MILLIS 2000            // máximo de espera a un cliente de la página de configuración
 #define ANEM_SAMPLES 15                       // lecturas del anemómetro para calcular la mediana
 
@@ -55,6 +55,9 @@ IPAddress AP_IP, STA_IP;
 // Controlamos el timeout entre recoleccion y envio de datos
 unsigned long last_timeout;
 unsigned long last_sta_retry = 0;
+bool sta_trying = false;
+unsigned long sta_try_start = 0;
+String default_sig;  // firma de los valores escritos en el código (ver loadConfig)
 
 // DHT22
 typedef struct {
@@ -89,6 +92,7 @@ void handleClient(WiFiClient client);
 void sendHTML(WiFiClient client, String content);
 
 bool sta_connect();
+void staWatchdog();
 void loadConfig();
 void saveConfig();
 String urlDecode(const String &s);
@@ -109,6 +113,10 @@ bool sendMeasurement(const char* host, uint16_t port, const char* path, float va
 void setup_wifi() {
   loadConfig();
   WiFi.mode(WIFI_AP_STA);
+
+  // Sin reconexión automática del core: si el WiFi local no está disponible, reintentaría en bucle
+  // y cada intento escanea canales, lo que deja al AP inaccesible. staWatchdog() reintenta con criterio.
+  WiFi.setAutoReconnect(false);
 
   // El AP se levanta primero: así la estación siempre se puede configurar,
   // aunque las credenciales del WiFi local sean incorrectas.
@@ -194,12 +202,8 @@ void loop() {
     last_timeout = millis();
   }
 
-  // Si se perdió el WiFi local, reintentamos sin bloquear el resto del programa
-  if (WiFi.status() != WL_CONNECTED && sta_ssid.length() > 0 && sta_password.length() > 0 &&
-      millis() - last_sta_retry > STA_RETRY_MILLIS) {
-    last_sta_retry = millis();
-    WiFi.begin(sta_ssid.c_str(), sta_password.c_str());
-  }
+  // Si no hay WiFi local, reintentamos sin bloquear el resto del programa
+  staWatchdog();
 
   // Escuchamos las peticiones de los clientes
   WiFiClient client = server.available();
@@ -388,8 +392,19 @@ String httpGet(const char* host, uint16_t port, const char* path) {
 // Mensaje a mostrar en la página de configuración tras guardar
 String config_msg = "";
 
+// Los valores escritos en el código (arriba) son los de fábrica. Si se editan y se vuelve a cargar el
+// firmware, mandan ellos: se detecta comparando una firma guardada junto con la configuración.
+// Si el código no cambió, manda lo guardado desde la página de configuración.
 void loadConfig() {
+  default_sig = sta_ssid + "|" + sta_password + "|" + remote_server_addr + "|" + remote_server_port + "|" + ap_password;
+
   prefs.begin("estacion", false);
+  if (prefs.getString("defSig", "") != default_sig) {
+    prefs.end();
+    Serial.println("Usando la configuracion del codigo.");
+    return;
+  }
+
   sta_ssid = prefs.getString("ssid", sta_ssid);
   sta_password = prefs.getString("pass", sta_password);
   remote_server_addr = prefs.getString("addr", remote_server_addr);
@@ -406,6 +421,7 @@ void saveConfig() {
   prefs.putString("addr", remote_server_addr);
   prefs.putString("port", remote_server_port);
   prefs.putString("apPass", ap_password);
+  prefs.putString("defSig", default_sig);
   prefs.end();
 }
 
@@ -475,12 +491,21 @@ void handleClient(WiFiClient client) {
   if (ap_changed) WiFi.softAP(AP_SSID, ap_password.c_str());
 }
 
+const char* wifiStatusName(wl_status_t st) {
+  switch (st) {
+    case WL_NO_SSID_AVAIL:  return "SSID no encontrado (revisar el nombre y que sea una red de 2.4 GHz)";
+    case WL_CONNECT_FAILED: return "fallo de autenticacion (revisar la contrasena)";
+    case WL_CONNECTION_LOST: return "conexion perdida";
+    default:                return "sin conexion";
+  }
+}
+
 // Conecta al WiFi local con un tiempo máximo de espera. Devuelve true si se conectó.
 bool sta_connect() {
   if (sta_ssid.length() == 0 || sta_password.length() == 0) return false;
 
   Serial.print("Conectando a "); Serial.println(sta_ssid);
-  WiFi.disconnect();
+  sta_trying = false;
   WiFi.begin(sta_ssid.c_str(), sta_password.c_str());
 
   unsigned long start = millis();
@@ -492,13 +517,41 @@ bool sta_connect() {
 
   last_sta_retry = millis();
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("No se pudo conectar al WiFi local; se reintentara en segundo plano.");
+    Serial.print("No se pudo conectar: "); Serial.println(wifiStatusName(WiFi.status()));
+    WiFi.disconnect();  // deja de escanear canales: libera la radio para el AP
     return false;
   }
 
   STA_IP = WiFi.localIP();
   Serial.print("Station Local IP: "); Serial.println(STA_IP.toString());
   return true;
+}
+
+// Mantiene la conexión al WiFi local sin perjudicar al AP. Mientras el ESP32 busca o reintenta
+// conectarse, la radio salta de canal y el AP deja de ser accesible. Por eso solo se intenta
+// cuando nadie está conectado al AP, y el intento se abandona al vencer el timeout o si alguien
+// se conecta al AP.
+void staWatchdog() {
+  if (WiFi.status() == WL_CONNECTED) {
+    sta_trying = false;
+    return;
+  }
+  if (sta_ssid.length() == 0 || sta_password.length() == 0) return;
+
+  if (sta_trying) {
+    if (millis() - sta_try_start > STA_CONNECT_TIMEOUT_MILLIS || WiFi.softAPgetStationNum() > 0) {
+      WiFi.disconnect();
+      sta_trying = false;
+      last_sta_retry = millis();
+    }
+    return;
+  }
+
+  if (millis() - last_sta_retry > STA_RETRY_MILLIS && WiFi.softAPgetStationNum() == 0) {
+    WiFi.begin(sta_ssid.c_str(), sta_password.c_str());
+    sta_trying = true;
+    sta_try_start = millis();
+  }
 }
 
 String urlDecode(const String &s) {
