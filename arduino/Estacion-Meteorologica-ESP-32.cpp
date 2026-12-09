@@ -3,6 +3,7 @@
 ******************************************************/
 
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <Preferences.h>
 #include <DHT_N128.h>
 
@@ -33,8 +34,9 @@
 // Estos valores son los de fábrica: la configuración guardada en memoria flash (loadConfig) los reemplaza.
 String sta_ssid = "SSID";
 String sta_password = "PASSWORD";
-String remote_server_addr = "127.0.0.1";
-String remote_server_port = "8080";
+// Servidor real: detrás de Cloudflare, que exige HTTPS (puerto 443). Para un servidor local usar su IP y 8080.
+String remote_server_addr = "estacion.n128.xyz";
+String remote_server_port = "443";
 String ap_password = AP_PASSWORD;
 
 // Configuración persistente (sobrevive a reinicios y cortes de luz)
@@ -284,12 +286,18 @@ bool sendMeasurement(const char* host, uint16_t port, const char* path, float va
       Serial.println("OK");
       return true;
     }
+    if (status >= 300 && status < 400) {
+      Serial.print("El servidor redirige ("); Serial.print(status);
+      Serial.println("): exige HTTPS. Usar el puerto 443 en la configuracion.");
+      return false;
+    }
     if (status >= 400 && status < 500) {
       Serial.print("Servidor rechazo la medicion ("); Serial.print(status); Serial.println("), no se reintenta.");
       return false;
     }
 
-    Serial.print("Fallo el envio (intento "); Serial.print(attempt); Serial.println("/2)");
+    Serial.print("Fallo el envio, estado "); Serial.print(status);
+    Serial.print(" (intento "); Serial.print(attempt); Serial.println("/2)");
     if (attempt < 2) delay(2000);
   }
   return false;
@@ -328,11 +336,18 @@ void handleSending() {
   }
 }
 
+// Con el puerto 443 se usa HTTPS; con cualquier otro, HTTP plano (servidor local).
+// El certificado no se valida (setInsecure): el ESP32 no tiene reloj y validarlo exigiría NTP.
 String httpPost(const char* host, uint16_t port, const char* path, const String& payload, const char* contentType) {
-  WiFiClient client;
+  bool tls = (port == 443);
+  WiFiClientSecure secure;
+  WiFiClient plain;
+  WiFiClient &client = tls ? static_cast<WiFiClient&>(secure) : plain;
   String response = "";
 
-  if (!client.connect(host, port)) {
+  if (tls) secure.setInsecure();
+
+  if (!(tls ? secure.connect(host, port, 10000) : plain.connect(host, port))) {
     Serial.print("No se pudo conectar a ");
     Serial.print(host);
     Serial.print(":");
@@ -347,8 +362,9 @@ String httpPost(const char* host, uint16_t port, const char* path, const String&
                "Connection: close\r\n\r\n" +
                payload);
 
+  // Con TLS la conexión puede figurar cerrada con datos todavía por leer
   unsigned long timeout = millis();
-  while (client.connected() && millis() - timeout < 5000) {
+  while ((client.connected() || client.available()) && millis() - timeout < 5000) {
     while (client.available()) {
       String line = client.readStringUntil('\n');
       response += line + "\n";
