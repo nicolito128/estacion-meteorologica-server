@@ -3,6 +3,7 @@
 ******************************************************/
 
 #include <WiFi.h>
+#include <Preferences.h>
 #include <DHT_N128.h>
 
 #include <Wire.h>
@@ -20,14 +21,24 @@
 
 // Access Point: el ESP32 actua como un router virtual para conectarnos
 #define AP_SSID "AP_ESTACION_METEOROLOGICA_GUEMES"
-#define AP_PASSWORD "12345678"
+#define AP_PASSWORD "12345678"  // contraseña por defecto; se puede cambiar desde la página de configuración
 #define TIMEOUT_LIMIT_MILLIS 600000
+#define FIRST_MEASUREMENT_DELAY_MILLIS 5000   // primera medición poco después de arrancar
+#define STA_CONNECT_TIMEOUT_MILLIS 15000      // máximo de espera al conectar al WiFi
+#define STA_RETRY_MILLIS 30000                // reintento de conexión si se pierde el WiFi
+#define CLIENT_TIMEOUT_MILLIS 2000            // máximo de espera a un cliente de la página de configuración
+#define ANEM_SAMPLES 15                       // lecturas del anemómetro para calcular la mediana
 
 // Credenciales para conectarse a una Red WiFi común
+// Estos valores son los de fábrica: la configuración guardada en memoria flash (loadConfig) los reemplaza.
 String sta_ssid = "SSID";
 String sta_password = "PASSWORD";
 String remote_server_addr = "127.0.0.1";
 String remote_server_port = "8080";
+String ap_password = AP_PASSWORD;
+
+// Configuración persistente (sobrevive a reinicios y cortes de luz)
+Preferences prefs;
 
 // Crearemos un servidor web que escuche en el puerto 80
 WiFiServer server(80);
@@ -43,6 +54,7 @@ IPAddress AP_IP, STA_IP;
 
 // Controlamos el timeout entre recoleccion y envio de datos
 unsigned long last_timeout;
+unsigned long last_sta_retry = 0;
 
 // DHT22
 typedef struct {
@@ -57,6 +69,7 @@ sensors_event_t pressure_event;
 Adafruit_BMP280 bmp;
 //Adafruit_Sensor *bmp_temp = bmp.getTemperatureSensor();
 Adafruit_Sensor *bmp_pressure = bmp.getPressureSensor();
+bool bmp_ok = false;
 
 float sea_level = 0.0;
 
@@ -75,7 +88,12 @@ String getParam(String line, const char *param);
 void handleClient(WiFiClient client);
 void sendHTML(WiFiClient client, String content);
 
-void sta_connect();
+bool sta_connect();
+void loadConfig();
+void saveConfig();
+String urlDecode(const String &s);
+String htmlEscape(const String &s);
+void setup_bmp();
 
 void collectDHT();
 void collectBMP();
@@ -86,14 +104,16 @@ void handleSending();
 
 String httpGet(const char* host, uint16_t port, const char* path);
 String httpPost(const char* host, uint16_t port, const char* path, const String& payload, const char* contentType = "application/json");
+bool sendMeasurement(const char* host, uint16_t port, const char* path, float value);
 
 void setup_wifi() {
+  loadConfig();
   WiFi.mode(WIFI_AP_STA);
 
-  sta_connect();
-
+  // El AP se levanta primero: así la estación siempre se puede configurar,
+  // aunque las credenciales del WiFi local sean incorrectas.
   Serial.println("Configurando AP (Access Point)");
-  bool ok = WiFi.softAP(AP_SSID, AP_PASSWORD);
+  bool ok = WiFi.softAP(AP_SSID, ap_password.c_str());
 
   if (ok) {
     AP_IP = WiFi.softAPIP();
@@ -102,7 +122,10 @@ void setup_wifi() {
   }
 
   server.begin();
-  last_timeout = millis();
+  sta_connect();
+
+  // La primera medición ocurre poco después de arrancar, no tras el intervalo completo
+  last_timeout = millis() - TIMEOUT_LIMIT_MILLIS + FIRST_MEASUREMENT_DELAY_MILLIS;
 }
 
 void setup_dht() {
@@ -112,10 +135,8 @@ void setup_dht() {
 
 void setup_bmp() {
   Serial.println("Configurando sensor BMP 280");
-  unsigned status;
-  //status = bmp.begin(BMP280_ADDRESS_ALT, BMP280_CHIPID);
-  status = bmp.begin(0x76);
-  if (!status) {
+  bmp_ok = bmp.begin(0x76);
+  if (!bmp_ok) {
     Serial.println(F("Could not find a valid BMP280 sensor, check wiring or "
                       "try a different address!"));
     Serial.print("SensorID was: 0x"); Serial.println(bmp.sensorID(),16);
@@ -123,7 +144,8 @@ void setup_bmp() {
     Serial.print("   ID of 0x56-0x58 represents a BMP 280,\n");
     Serial.print("        ID of 0x60 represents a BME 280.\n");
     Serial.print("        ID of 0x61 represents a BME 680.\n");
-    while (1) delay(10);
+    Serial.println("Se continua sin el BMP280; se reintentara en la proxima medicion.");
+    return;
   }
 
   /* Default settings from datasheet. */
@@ -172,6 +194,13 @@ void loop() {
     last_timeout = millis();
   }
 
+  // Si se perdió el WiFi local, reintentamos sin bloquear el resto del programa
+  if (WiFi.status() != WL_CONNECTED && sta_ssid.length() > 0 && sta_password.length() > 0 &&
+      millis() - last_sta_retry > STA_RETRY_MILLIS) {
+    last_sta_retry = millis();
+    WiFi.begin(sta_ssid.c_str(), sta_password.c_str());
+  }
+
   // Escuchamos las peticiones de los clientes
   WiFiClient client = server.available();
   if (client) {
@@ -188,6 +217,13 @@ void collectDHT() {
 }
 
 void collectBMP() {
+  if (!bmp_ok) setup_bmp();  // reintenta por si el sensor se conectó después
+  if (!bmp_ok) {
+    pressure_event.pressure = 0;  // no se envía (ver handleSending)
+    sea_level = 0.0;
+    return;
+  }
+
   bmp_pressure->getEvent(&pressure_event);
   sea_level = bmp.readAltitude();
 }
@@ -210,8 +246,49 @@ float volt_to_vel(int pin) {
   return velocity;
 }
 
+// Mediana de varias lecturas: descarta los picos de ruido del ADC.
+// La conversión de voltaje a velocidad (volt_to_vel) no cambia.
 void collectAnemometro() {
-  anem_velocity = volt_to_vel(PIN_ANEMOMETRO);
+  float samples[ANEM_SAMPLES];
+  for (int i = 0; i < ANEM_SAMPLES; i++) {
+    float v = volt_to_vel(PIN_ANEMOMETRO);
+    int j = i;
+    while (j > 0 && samples[j - 1] > v) {  // ordenamiento por inserción
+      samples[j] = samples[j - 1];
+      j--;
+    }
+    samples[j] = v;
+    delay(10);
+  }
+  anem_velocity = samples[ANEM_SAMPLES / 2];
+}
+
+// Envía una medición. Reintenta una vez si falló la conexión o el servidor (5xx);
+// no reintenta si el servidor la rechazó (4xx, p. ej. valor fuera de rango).
+// El formato de la petición no cambia: POST <path> con {"value": N}.
+bool sendMeasurement(const char* host, uint16_t port, const char* path, float value) {
+  String payload = "{\"value\":" + String(value) + "}";
+  Serial.print("Sending "); Serial.print(path); Serial.print(" payload: "); Serial.println(payload);
+
+  for (int attempt = 1; attempt <= 2; attempt++) {
+    String res = httpPost(host, port, path, payload, "application/json");
+
+    int status = 0;
+    if (res.startsWith("HTTP/")) status = res.substring(res.indexOf(' ') + 1).toInt();
+
+    if (status == 200) {
+      Serial.println("OK");
+      return true;
+    }
+    if (status >= 400 && status < 500) {
+      Serial.print("Servidor rechazo la medicion ("); Serial.print(status); Serial.println("), no se reintenta.");
+      return false;
+    }
+
+    Serial.print("Fallo el envio (intento "); Serial.print(attempt); Serial.println("/2)");
+    if (attempt < 2) delay(2000);
+  }
+  return false;
 }
 
 void handleSending() {
@@ -220,72 +297,30 @@ void handleSending() {
 
   const char *host = remote_server_addr.c_str();
   uint16_t port = (uint16_t)(remote_server_port.toInt());
-  String path, payload, res;
+  if (port == 0) return;
 
   if (!isnan(status_dht.temp)) {
-    Serial.println("Sending temperature...");
-
-    path = "/measurements/temperature";
-    payload = "{\"value\":" + String(status_dht.temp) + "}";
-    Serial.print("Payload: "); Serial.println(payload);
-
-    res = httpPost(host, port, path.c_str(), payload, "application/json");
-    Serial.println(res);
+    sendMeasurement(host, port, "/measurements/temperature", status_dht.temp);
   }
 
   if (!isnan(status_dht.rh) && status_dht.rh > 0) {
-    Serial.println("Sending relative humidity...");
-
-    path = "/measurements/humidity";
-    payload = "{\"value\":" + String(status_dht.rh) + "}";
-    Serial.print("Payload: "); Serial.println(payload);
-
-    res = httpPost(host, port, path.c_str(), payload, "application/json");
-    Serial.println(res);
+    sendMeasurement(host, port, "/measurements/humidity", status_dht.rh);
   }
 
   if (!isnan(pressure_event.pressure) && pressure_event.pressure > 0) {
-    Serial.println("Sending pressure...");
-
-    path = "/measurements/pressure";
-    payload = "{\"value\":" + String(pressure_event.pressure) + "}";
-    Serial.print("Payload: "); Serial.println(payload);
-
-    res = httpPost(host, port, path.c_str(), payload, "application/json");
-    Serial.println(res);
+    sendMeasurement(host, port, "/measurements/pressure", pressure_event.pressure);
   }
 
   if (sea_level > 0.0) {
-    Serial.println("Sending sea level...");
-
-    path = "/measurements/sea-level";
-    payload = "{\"value\":" + String(sea_level) + "}";
-    Serial.print("Payload: "); Serial.println(payload);
-
-    res = httpPost(host, port, path.c_str(), payload, "application/json");
-    Serial.println(res);
+    sendMeasurement(host, port, "/measurements/sea-level", sea_level);
   }
 
   if (uv_intensity > 0.0) {
-    Serial.println("Sending UV intensity...");
-
-    path = "/measurements/uv";
-    payload = "{\"value\":" + String(uv_intensity) + "}";
-    Serial.print("Payload: "); Serial.println(payload);
-
-    res = httpPost(host, port, path.c_str(), payload, "application/json");
-    Serial.println(res);
+    sendMeasurement(host, port, "/measurements/uv", uv_intensity);
   }
 
   if (anem_velocity > 0.0) {
-    Serial.println("Sending Wind Speed...");
-
-    path = "/measurements/wind-speed";
-    payload = "{\"value\":" + String(anem_velocity) + "}";
-    Serial.print("Payload: "); Serial.println(payload);
-
-    res = httpPost(host, port, path.c_str(), payload, "application/json");
-    Serial.println(res);
+    sendMeasurement(host, port, "/measurements/wind-speed", anem_velocity);
   }
 }
 
@@ -350,19 +385,79 @@ String httpGet(const char* host, uint16_t port, const char* path) {
   return response;
 }
 
+// Mensaje a mostrar en la página de configuración tras guardar
+String config_msg = "";
+
+void loadConfig() {
+  prefs.begin("estacion", false);
+  sta_ssid = prefs.getString("ssid", sta_ssid);
+  sta_password = prefs.getString("pass", sta_password);
+  remote_server_addr = prefs.getString("addr", remote_server_addr);
+  remote_server_port = prefs.getString("port", remote_server_port);
+  String ap = prefs.getString("apPass", ap_password);
+  if (ap.length() >= 8) ap_password = ap;  // el AP exige al menos 8 caracteres
+  prefs.end();
+}
+
+void saveConfig() {
+  prefs.begin("estacion", false);
+  prefs.putString("ssid", sta_ssid);
+  prefs.putString("pass", sta_password);
+  prefs.putString("addr", remote_server_addr);
+  prefs.putString("port", remote_server_port);
+  prefs.putString("apPass", ap_password);
+  prefs.end();
+}
+
+// Aplica los parámetros de /config?... Los campos vacíos no modifican nada.
+// Devuelve true si cambió la contraseña del AP (hay que reiniciar el AP para aplicarla).
+bool applyConfig(const String &req) {
+  bool ap_changed = false;
+  String v;
+
+  v = getParam(req, "ssid");
+  if (v.length() > 0) sta_ssid = v;
+
+  v = getParam(req, "pass");
+  if (v.length() > 0) sta_password = v;
+
+  v = getParam(req, "serverAddr");
+  if (v.length() > 0) remote_server_addr = v;
+
+  v = getParam(req, "serverPort");
+  long port = v.toInt();
+  if (port > 0 && port < 65536) remote_server_port = String(port);
+
+  v = getParam(req, "apPass");
+  if (v.length() > 0) {
+    if (v.length() < 8 || v.length() > 63) {
+      config_msg = "La contraseña del AP debe tener entre 8 y 63 caracteres: no se cambió.";
+    } else if (v != ap_password) {
+      ap_password = v;
+      ap_changed = true;
+    }
+  }
+
+  saveConfig();
+  return ap_changed;
+}
+
 void handleClient(WiFiClient client) {
-  while (client.connected()) {
+  bool ap_changed = false;
+  bool wifi_changed = false;
+  unsigned long start = millis();
+
+  // Con timeout: un cliente que conecta y no envía nada no puede bloquear la estación
+  while (client.connected() && millis() - start < CLIENT_TIMEOUT_MILLIS && request.length() < 2048) {
     if (client.available()) {
       char c = client.read();
       request += c;
 
       if (request.endsWith("\r\n")) {
         if (request.startsWith("GET /config?")) {
-          sta_ssid = getParam(request, "ssid");
-          sta_password = getParam(request, "pass");
-          remote_server_addr = getParam(request, "serverAddr");
-          remote_server_port = getParam(request, "serverPort");
-          sta_connect();
+          ap_changed = applyConfig(request);
+          wifi_changed = true;
+          if (config_msg.length() == 0) config_msg = "Configuración guardada.";
         }
 
         sendHTML(client, mainPage());
@@ -372,20 +467,70 @@ void handleClient(WiFiClient client) {
   }
 
   delay(1);
+  client.stop();
   request = "";
+
+  // Se aplica después de responder: reconectar el WiFi o reiniciar el AP corta la conexión del cliente
+  if (wifi_changed) sta_connect();
+  if (ap_changed) WiFi.softAP(AP_SSID, ap_password.c_str());
 }
 
-void sta_connect() {
-  if (sta_ssid.length() > 0 && sta_password.length() > 0) {
-    WiFi.begin(sta_ssid, sta_password);
-    while (WiFi.status() != WL_CONNECTED) {
-      delay(250);
-      Serial.print(".");
-    }
-    Serial.println();
-    STA_IP = WiFi.localIP();
-    Serial.print("Station Local IP: "); Serial.println(STA_IP.toString());
+// Conecta al WiFi local con un tiempo máximo de espera. Devuelve true si se conectó.
+bool sta_connect() {
+  if (sta_ssid.length() == 0 || sta_password.length() == 0) return false;
+
+  Serial.print("Conectando a "); Serial.println(sta_ssid);
+  WiFi.disconnect();
+  WiFi.begin(sta_ssid.c_str(), sta_password.c_str());
+
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < STA_CONNECT_TIMEOUT_MILLIS) {
+    delay(250);
+    Serial.print(".");
   }
+  Serial.println();
+
+  last_sta_retry = millis();
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("No se pudo conectar al WiFi local; se reintentara en segundo plano.");
+    return false;
+  }
+
+  STA_IP = WiFi.localIP();
+  Serial.print("Station Local IP: "); Serial.println(STA_IP.toString());
+  return true;
+}
+
+String urlDecode(const String &s) {
+  String out;
+  out.reserve(s.length());
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '+') {
+      out += ' ';
+    } else if (c == '%' && i + 2 < s.length() && isxdigit(s[i + 1]) && isxdigit(s[i + 2])) {
+      char hex[3] = {s[i + 1], s[i + 2], 0};
+      out += (char)strtol(hex, NULL, 16);
+      i += 2;
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
+String htmlEscape(const String &s) {
+  String out;
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else if (c == '\'') out += "&#39;";
+    else out += c;
+  }
+  return out;
 }
 
 String getParam(String line, const char *param) {
@@ -405,12 +550,13 @@ String getParam(String line, const char *param) {
   if (valEnd < 0) valEnd = line.indexOf(" ", valStart);  // Termina con espacio o fin de línea
   if (valEnd < 0) valEnd = line.length();
 
-  return line.substring(valStart, valEnd);
+  // Los valores llegan codificados (%40, +, etc.)
+  return urlDecode(line.substring(valStart, valEnd));
 }
 
 void sendHTML(WiFiClient client, String content) {
   client.println("HTTP/1.1 200 OK");
-  client.println("Content-Type: text/html");
+  client.println("Content-Type: text/html; charset=utf-8");
   client.println("Connection: close");
   client.println();
   client.println(content);
@@ -424,25 +570,35 @@ String mainPage() {
   html += "</head><body>";
   html += "<h1>Configuración de Estación Meteorológica Güemes</h1>";
 
+  if (config_msg.length() > 0) {
+    html += "<p><strong>" + htmlEscape(config_msg) + "</strong></p>";
+    config_msg = "";
+  }
+
   if (sta_ssid.length() > 0) {
-    html += "<p><strong>Wi-Fi Local: </strong> <em>" + sta_ssid + "</em></p>";
+    html += "<p><strong>Wi-Fi Local: </strong> <em>" + htmlEscape(sta_ssid) + "</em></p>";
   } else {
     html += "<p><strong>Wi-Fi Local: </strong> <em>no definido</em></p>";
   }
 
-  html += "<p><strong>Local IP: </strong> <em>" + STA_IP.toString() + "</em></p>";
+  if (WiFi.status() == WL_CONNECTED) {
+    html += "<p><strong>Local IP: </strong> <em>" + WiFi.localIP().toString() + "</em></p>";
+  } else {
+    html += "<p><strong>Local IP: </strong> <em>sin conexión</em></p>";
+  }
 
   if (remote_server_addr.length() > 0 && remote_server_port.length() > 0) {
-    html += "<p><strong>Servidor remoto: </strong> <em>" + remote_server_addr + ":" + remote_server_port + "</em></p>";
+    html += "<p><strong>Servidor remoto: </strong> <em>" + htmlEscape(remote_server_addr) + ":" + htmlEscape(remote_server_port) + "</em></p>";
   } else {
     html += "<p><strong>Servidor remoto: </strong> <em>no definido</em></p>";
   }
 
   html += "<form action='/config'><fieldset><legend>Configuración</legend>";
-  html += "<p><label for='ssid'>SSID: </label><input type='text' name='ssid' id='ssid' placeholder='Local-WiFi-Name' required></p>";
-  html += "<p><label for='pass'>Contraseña: </label><input type='password' name='pass' id='pass' placeholder='**********' required></p>";
-  html += "<p><label for='serverAddr'>Addr Servidor: </label><input type='text' name='serverAddr' id='serverAddr' placeholder='127.0.0.1' required></p>";
-  html += "<p><label for='serverPort'>Port Servidor: </label><input type='text' name='serverPort' id='serverPort' placeholder='8080' value='8080' required></p>";
+  html += "<p><label for='ssid'>SSID: </label><input type='text' name='ssid' id='ssid' placeholder='Local-WiFi-Name' value='" + htmlEscape(sta_ssid) + "' required></p>";
+  html += "<p><label for='pass'>Contraseña del WiFi: </label><input type='password' name='pass' id='pass' placeholder='(vacío = no cambiar)'></p>";
+  html += "<p><label for='serverAddr'>Addr Servidor: </label><input type='text' name='serverAddr' id='serverAddr' placeholder='127.0.0.1' value='" + htmlEscape(remote_server_addr) + "' required></p>";
+  html += "<p><label for='serverPort'>Port Servidor: </label><input type='text' name='serverPort' id='serverPort' placeholder='8080' value='" + htmlEscape(remote_server_port) + "' required></p>";
+  html += "<p><label for='apPass'>Nueva contraseña de esta red (AP): </label><input type='password' name='apPass' id='apPass' placeholder='(vacío = no cambiar)' minlength='8' maxlength='63'></p>";
   html += "<p><input type='submit' value='Actualizar'></p>";
   html += "</fieldset></form>";
   html += "</body></html>";
