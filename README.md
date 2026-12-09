@@ -4,7 +4,7 @@ Servidor para el proyecto de Estación Meteorológica del Sirolli
 
 ## Requerimientos
 
-- [Go >= 1.25](https://go.dev/dl/)
+- [Go >= 1.27.4](https://go.dev/dl/)
 
 ### Opcionales
 

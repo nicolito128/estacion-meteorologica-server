@@ -1,7 +1,7 @@
 # Imagen base
-FROM golang:1.25-alpine3.22 AS base
+FROM golang:1.27.4-alpine3.24 AS base
 
-ENV DIR /server
+ENV DIR=/server
 
 WORKDIR $DIR
 
