@@ -4,7 +4,6 @@ services:
       context: .
       dockerfile: Containerfile
     ports:
-      - "8080:8080"
+      - "5152:8080"
     volumes:
-      - ./data:/server/data
-
+      - ./data:/server/data:Z
