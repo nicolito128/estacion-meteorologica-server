@@ -6,171 +6,89 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Estación Meteorológica | Proyecto IoT para Robótica y Automatización</title>
     <style>
-        .table-container {
-            overflow-y: auto;
-            max-height: 300px;
-            width: 100%;
-            display: inline-block;
+        :root {
+            --bg: #f3f6fa;
+            --card: #fff;
+            --text: #1f2933;
+            --muted: #6b7785;
+            --accent: #1f6feb;
+            --border: #e1e7ef;
+        }
+
+        * { box-sizing: border-box; }
+
+        body {
+            margin: 0;
+            padding: 24px 16px 40px;
+            background: var(--bg);
+            color: var(--text);
+            font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        }
+
+        header, main { max-width: 1200px; margin: 0 auto; }
+
+        header {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
             margin-bottom: 20px;
         }
 
-        table {
-            border: 1px solid gray;
-            width: 100%;
-            border-collapse: collapse;
+        h1 { margin: 0; font-size: 1.5rem; }
+
+        .pill {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 999px;
+            padding: 4px 12px;
+            font-size: .875rem;
+            color: var(--muted);
         }
 
-        th,
-        td {
-            border: 1px solid gray;
-            text-align: center;
-            width: 33%;
-            padding: 5px;
+        main {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+            gap: 16px;
         }
 
-        th {
-            background-color: #f2f2f2;
+        .card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 16px;
+            box-shadow: 0 1px 3px rgba(16, 24, 40, .06);
         }
 
-        .display-section {
-            border-bottom: 2px solid #eee;
-            margin-bottom: 20px;
-        }
+        .card h2 { margin: 0 0 8px; font-size: 1rem; color: var(--muted); font-weight: 600; }
+
+        .current { font-size: 2.25rem; font-weight: 700; color: var(--accent); line-height: 1.1; }
+        .current small { font-size: 1rem; font-weight: 500; color: var(--muted); }
+        .updated { font-size: .8rem; color: var(--muted); margin: 2px 0 12px; }
+        .updated.stale { color: #c0392b; }
+
+        .stats { display: flex; gap: 8px; margin-bottom: 12px; }
+        .stats div { flex: 1; background: var(--bg); border-radius: 8px; padding: 6px 8px; font-size: .75rem; color: var(--muted); }
+        .stats b { display: block; font-size: 1rem; color: var(--text); }
+
+        .table-container { max-height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+
+        table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+        th, td { padding: 6px 8px; text-align: left; }
+        td:last-child, th:last-child { text-align: right; }
+        th { position: sticky; top: 0; background: #f8fafc; color: var(--muted); font-weight: 600; }
+        tbody tr:nth-child(even) { background: #fafbfd; }
     </style>
 </head>
 
 <body>
-    <h1>Estación Meteorológica Sirolli (Gral. Güemes)</h1>
+    <header>
+        <h1>Estación Meteorológica Sirolli (Gral. Güemes)</h1>
+        <span class="pill">Uptime: <strong id="ping">00:00:00</strong></span>
+    </header>
 
-    <p>
-        <strong>Uptime:</strong> <span id="ping">00:00:00</span>
-    </p>
-
-    <section id="tempSection" class="display-section">
-        <h2>Temperaturas</h2>
-        <p>
-            Promedio actual: <span id="tempAvg">--</span> °C |
-            Minimo registrado: <span id="tempMin">--</span> °C |
-            Máximo registrado: <span id="tempMax">--</span> °C
-        </p>
-        <div class="table-container">
-            <table id="tempTable">
-                <thead>
-                    <tr>
-                        <th>Tiempo</th>
-                        <th>Host</th>
-                        <th>°C</th>
-                    </tr>
-                </thead>
-                <tbody id="tempBody"></tbody>
-            </table>
-        </div>
-    </section>
-
-    <section id="rhSection" class="display-section">
-        <h2>Humedades Relativas</h2>
-        <p>
-            Promedio actual: <span id="rhAvg">--</span> %RH |
-            Minimo registrado: <span id="rhMin">--</span> %RH |
-            Máximo registrado: <span id="rhMax">--</span> %RH
-        </p>
-        <div class="table-container">
-            <table id="rhTable">
-                <thead>
-                    <tr>
-                        <th>Tiempo</th>
-                        <th>Host</th>
-                        <th>RH%</th>
-                    </tr>
-                </thead>
-                <tbody id="rhBody"></tbody>
-            </table>
-        </div>
-    </section>
-
-    <section id="windSection" class="display-section">
-        <h2>Velocidad del Viento</h2>
-        <p>
-            Promedio actual: <span id="windAvg">--</span> km/h |
-            Minimo registrado: <span id="windMin">--</span> km/h |
-            Máximo registrado: <span id="windMax">--</span> km/h
-        </p>
-        <div class="table-container">
-            <table id="windTable">
-                <thead>
-                    <tr>
-                        <th>Tiempo</th>
-                        <th>Host</th>
-                        <th>km/h</th>
-                    </tr>
-                </thead>
-                <tbody id="windBody"></tbody>
-            </table>
-        </div>
-    </section>
-
-    <section id="seaSection" class="display-section">
-        <h2>Nivel del Mar</h2>
-        <p>
-            Promedio actual: <span id="seaLevelAvg">--</span> m |
-            Minimo registrado: <span id="seaLevelMin">--</span> m |
-            Máximo registrado: <span id="seaLevelMax">--</span> m
-        </p>
-        <div class="table-container">
-            <table id="seaLevelTable">
-                <thead>
-                    <tr>
-                        <th>Tiempo</th>
-                        <th>Host</th>
-                        <th>m</th>
-                    </tr>
-                </thead>
-                <tbody id="seaLevelBody"></tbody>
-            </table>
-        </div>
-    </section>
-
-    <section id="pressSection" class="display-section">
-        <h2>Presión Atmosférica</h2>
-        <p>
-            Promedio actual: <span id="pressAvg">--</span> hPa |
-            Minimo registrado: <span id="pressMin">--</span> hPa |
-            Máximo registrado: <span id="pressMax">--</span> hPa
-        </p>
-        <div class="table-container">
-            <table id="pressTable">
-                <thead>
-                    <tr>
-                        <th>Tiempo</th>
-                        <th>Host</th>
-                        <th>hPa</th>
-                    </tr>
-                </thead>
-                <tbody id="pressBody"></tbody>
-            </table>
-        </div>
-    </section>
-
-    <section id="uvSection" class="display-section">
-        <h2>Índice UV</h2>
-        <p>
-            Promedio actual: <span id="uvAvg">--</span> |
-            Minimo registrado: <span id="uvMin">--</span> |
-            Máximo registrado: <span id="uvMax">--</span>
-        </p>
-        <div class="table-container">
-            <table id="uvTable">
-                <thead>
-                    <tr>
-                        <th>Tiempo</th>
-                        <th>Host</th>
-                        <th>Índice</th>
-                    </tr>
-                </thead>
-                <tbody id="uvBody"></tbody>
-            </table>
-        </div>
-    </section>
+    <main id="cards"></main>
 
     <script src="./main.js"></script>
 </body>

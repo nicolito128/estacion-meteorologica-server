@@ -1,164 +1,97 @@
+const REFRESH_MS = 60000;   // los datos llegan cada varios minutos, no hace falta más
+const STALE_MS = 30 * 60000; // sin datos hace más de esto => se marca en rojo
 
-window.onload = start;
+const SENSORS = [
+    { path: "temperature", title: "Temperatura", unit: "°C" },
+    { path: "humidity", title: "Humedad relativa", unit: "%RH" },
+    { path: "wind-speed", title: "Velocidad del viento", unit: "km/h" },
+    { path: "pressure", title: "Presión atmosférica", unit: "hPa" },
+    { path: "sea-level", title: "Nivel del mar", unit: "m" },
+    { path: "uv", title: "Índice UV", unit: "" },
+];
 
-async function start() {
-    const defaultInterval = 15000;
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const fmt = (n) => Number(n).toFixed(2);
+const fmtDate = (ts) => new Date(ts).toLocaleString("es-AR", { dateStyle: "short", timeStyle: "medium" });
 
-    const humidityData = {
-        name: "humidity",
-        path: "/measurements/humidity",
-        interval: defaultInterval,
-        displayNode: document.getElementById("rhBody"),
-        avgNode: document.getElementById("rhAvg"),
-        minNode: document.getElementById("rhMin"),
-        maxNode: document.getElementById("rhMax"),
-    };
-
-    const temperatureData = {
-        name: "temperature",
-        path: "/measurements/temperature",
-        interval: defaultInterval,
-        displayNode: document.getElementById("tempBody"),
-        avgNode: document.getElementById("tempAvg"),
-        minNode: document.getElementById("tempMin"),
-        maxNode: document.getElementById("tempMax"),
-    };
-
-    const windSpeedData = {
-        name: "wind-speed",
-        path: "/measurements/wind-speed",
-        interval: defaultInterval,
-        displayNode: document.getElementById("windBody"),
-        avgNode: document.getElementById("windAvg"),
-        minNode: document.getElementById("windMin"),
-        maxNode: document.getElementById("windMax"),
-    };
-
-    const seaLevelData = {
-        name: "sea-level",
-        path: "/measurements/sea-level",
-        interval: defaultInterval,
-        displayNode: document.getElementById("seaLevelBody"),
-        avgNode: document.getElementById("seaLevelAvg"),
-        minNode: document.getElementById("seaLevelMin"),
-        maxNode: document.getElementById("seaLevelMax"),
-    };
-
-    const pressureData = {
-        name: "pressure",
-        path: "/measurements/pressure",
-        interval: defaultInterval,
-        displayNode: document.getElementById("pressBody"),
-        avgNode: document.getElementById("pressAvg"),
-        minNode: document.getElementById("pressMin"),
-        maxNode: document.getElementById("pressMax"),
-    };
-
-    const uvData = {
-        name: "uv",
-        path: "/measurements/uv",
-        interval: defaultInterval,
-        displayNode: document.getElementById("uvBody"),
-        avgNode: document.getElementById("uvAvg"),
-        minNode: document.getElementById("uvMin"),
-        maxNode: document.getElementById("uvMax"),
-    };
-
-    handleInterval(updatePing, 1000);
-    handleInterval(updateMeasurement(humidityData), humidityData.interval);
-    handleInterval(updateMeasurement(temperatureData), temperatureData.interval);
-    handleInterval(updateMeasurement(windSpeedData), windSpeedData.interval);
-    handleInterval(updateMeasurement(seaLevelData), seaLevelData.interval);
-    handleInterval(updateMeasurement(pressureData), pressureData.interval);
-    handleInterval(updateMeasurement(uvData), uvData.interval);
+function ago(ms) {
+    const m = Math.round(ms / 60000);
+    if (m < 1) return "hace instantes";
+    if (m < 60) return `hace ${m} min`;
+    return m < 1440 ? `hace ${Math.floor(m / 60)} h` : `hace ${Math.floor(m / 1440)} d`;
 }
 
-function updateMeasurement(options) {
-    if (!options?.name || !options?.path) {
-        console.error("Invalid options for updateMeasurement");
-        return;
-    }
-    if (!options?.interval || isNaN(options.interval) || options.interval < 1000) {
-        console.error("Invalid interval for updateMeasurement, setting to 5000ms");
-        options.interval = 5000;
-    }
-    if (!options?.displayNode || !options?.avgNode || !options?.minNode || !options?.maxNode) {
-        console.error("Invalid display nodes for updateMeasurement");
-        return;
-    }
-
-    return async function() {
-        console.log("Updating measurement data for " + options.name);
-        try {
-            const result = await fetch(options.path).then(res => res.json()).catch(e => { throw e });
-            if (!result?.data || result.data.length === 0) {
-                throw new Error("No data received for " + options.name);
-            }
-
-            const samples = result.data;
-            let html = "";
-            let total = 0.0, minValue = samples[0]?.value ?? 9999, maxValue = samples[0]?.value ?? -9999;
-            for (let i = samples.length - 1; i >= 0; i--) {
-                const elem = samples[i];
-                if (minValue > elem.value) minValue = elem.value;
-                if (maxValue < elem.value) maxValue = elem.value;
-                total += parseFloat(elem.value);
-                html += `<tr><td>${elem.timestamp}</td> <td>${elem.host}</td> <td>${elem.value}</td></tr>`;
-            }
-
-            options.displayNode.innerHTML = html;
-            options.avgNode.textContent = (total / samples.length).toFixed(2);
-            options.minNode.textContent = minValue.toFixed(2);
-            options.maxNode.textContent = maxValue.toFixed(2);
-        } catch (e) {
-            console.error("Error trying to update mesasurement data", e);
-            clearInterval(window[`_updateMeasurement_${options.name}_interval`]);
-        }
-    }
+function buildCard(s) {
+    const card = document.createElement("section");
+    card.className = "card";
+    card.innerHTML = `
+        <h2>${s.title}</h2>
+        <div class="current"><span data-r="value">--</span> <small>${s.unit}</small></div>
+        <div class="updated" data-r="updated">Sin datos</div>
+        <div class="stats">
+            <div>Promedio<b data-r="avg">--</b></div>
+            <div>Mínimo<b data-r="min">--</b></div>
+            <div>Máximo<b data-r="max">--</b></div>
+        </div>
+        <div class="table-container">
+            <table>
+                <thead><tr><th>Fecha</th><th>Host</th><th>${s.unit || "Valor"}</th></tr></thead>
+                <tbody data-r="body"></tbody>
+            </table>
+        </div>`;
+    s.el = Object.fromEntries([...card.querySelectorAll("[data-r]")].map((n) => [n.dataset.r, n]));
+    document.getElementById("cards").appendChild(card);
 }
 
-async function handleInterval(callback, time) {
-    if (typeof callback === 'function') {
-        callback();
-        window[`_${callback.name}_interval_${Math.random()}`] = setInterval(callback, time);
-    }
-}
-
-async function updatePing() {
-    const counter = document.getElementById("ping");
+async function updateSensor(s) {
     try {
-        const res = await fetch("/ping");
-        if (!res.ok) {
-            console.log(res);
-            return
-        }
+        const res = await fetch(`/measurements/${s.path}`);
+        if (!res.ok) throw new Error(res.status);
+        const { data, stats } = await res.json();
+        if (!data?.length) return;
 
-        const data = await res.json();
-        if (!data) {
-            console.log(data);
-            return
-        }
+        // Más nuevo primero; una sola asignación al DOM
+        s.el.body.innerHTML = data.slice().reverse()
+            .map((m) => `<tr><td>${esc(fmtDate(m.timestamp))}</td><td>${esc(m.host)}</td><td>${fmt(m.value)}</td></tr>`)
+            .join("");
 
-        counter.textContent = parseMillisecondsIntoReadableTime(data.ping);
+        const last = data[data.length - 1];
+        const age = Date.now() - new Date(last.timestamp).getTime();
+        s.el.value.textContent = fmt(last.value);
+        s.el.updated.textContent = `Actualizado ${ago(age)}`;
+        s.el.updated.classList.toggle("stale", age > STALE_MS);
+        s.el.avg.textContent = fmt(stats.avg);
+        s.el.min.textContent = fmt(stats.min);
+        s.el.max.textContent = fmt(stats.max);
+    } catch (e) {
+        console.error(`Error actualizando ${s.path}`, e);
+    }
+}
+
+const updateAll = () => Promise.all(SENSORS.map(updateSensor));
+const updateIfVisible = () => document.hidden || updateAll();
+
+// Uptime: se consulta al servidor una vez por minuto y se incrementa localmente cada segundo
+let uptimeMs = 0;
+async function syncUptime() {
+    try {
+        uptimeMs = (await (await fetch("/ping")).json()).ping;
     } catch (e) {
         console.error(e);
-        clearInterval(window[`_updatePing_interval`]);
     }
 }
 
-function parseMillisecondsIntoReadableTime(milliseconds) {
-    const hours = milliseconds / (1000 * 60 * 60);
-    const absoluteHours = Math.floor(hours);
-    const h = absoluteHours > 9 ? absoluteHours : '0' + absoluteHours;
-
-    const minutes = (hours - absoluteHours) * 60;
-    const absoluteMinutes = Math.floor(minutes);
-    const m = absoluteMinutes > 9 ? absoluteMinutes : '0' + absoluteMinutes;
-
-    const seconds = (minutes - absoluteMinutes) * 60;
-    const absoluteSeconds = Math.floor(seconds);
-    const s = absoluteSeconds > 9 ? absoluteSeconds : '0' + absoluteSeconds;
-
-    return h + ':' + m + ':' + s;
+function renderUptime() {
+    const t = Math.floor(uptimeMs / 1000);
+    const p = (n) => String(n).padStart(2, "0");
+    document.getElementById("ping").textContent = `${p(Math.floor(t / 3600))}:${p(Math.floor(t / 60) % 60)}:${p(t % 60)}`;
+    uptimeMs += 1000;
 }
 
+SENSORS.forEach(buildCard);
+updateAll();
+syncUptime().then(renderUptime);
+setInterval(updateIfVisible, REFRESH_MS);
+document.addEventListener("visibilitychange", updateIfVisible);
+setInterval(syncUptime, REFRESH_MS);
+setInterval(renderUptime, 1000);

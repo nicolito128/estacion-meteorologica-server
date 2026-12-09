@@ -10,11 +10,17 @@ import (
 )
 
 func ReadAll(filepath string) ([][]string, error) {
-	file, err := os.OpenFile(filepath, os.O_RDONLY|os.O_CREATE, 0o644)
+	file, err := os.Open(filepath)
 	if err != nil {
 		return nil, fmt.Errorf("error opening file: %w", err)
 	}
-	return csv.NewReader(file).ReadAll()
+	defer file.Close()
+
+	// Tolerante: las filas con otra cantidad de campos no rompen la lectura
+	r := csv.NewReader(file)
+	r.FieldsPerRecord = -1
+	r.LazyQuotes = true
+	return r.ReadAll()
 }
 
 func WriteLine(filepath string, record []string) error {
